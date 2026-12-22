@@ -402,33 +402,17 @@ function buildSessionWorkbook(sessions) {
     }
     usedNames.add(name.toLowerCase());
 
-    const mainZeny = (session.items || []).reduce((sum, item) => sum + (item.qty || 0) * (item.sell || 0), 0);
-    const extraZeny = (session.extraItems || []).reduce((sum, item) => sum + (item.qty || 0) * (item.sell || 0), 0);
-    const costs = (session.costs || []).reduce((sum, item) => sum + (item.qty || 0) * (item.sell || 0), 0);
-    const rows = [
-      ["Ragnarok Online Zeny Session"],
-      ["Date", Number.isNaN(date.getTime()) ? "" : date.toLocaleString()],
-      ["Map", session.mapName || ""],
-      ["Duration", fmtTime(session.durationMs || 0)],
-      ["Main Zeny", mainZeny],
-      ["Extra Zeny", extraZeny],
-      ["Costs", costs],
-      ["Net Zeny", mainZeny - costs],
-      ["Zeny per Hour", historyZenyPerHour(session)],
-      ["Notes", session.notes || ""],
-      [],
-      ["Section", "Item", "Quantity", "Unit Price", "Line Total", "Price Source"],
-    ];
-    [["Main", session.items], ["Extras", session.extraItems], ["Costs", session.costs]].forEach(([section, items]) => {
-      (items || []).forEach((item) => rows.push([
-        section,
-        item.name || "",
-        item.qty || 0,
-        item.sell || 0,
-        (item.qty || 0) * (item.sell || 0),
-        item.priceSource || "",
-      ]));
-    });
+    const dateText = Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
+    const items = [...(session.items || []), ...(session.extraItems || [])];
+    const rows = [["Date", "Item", "Quantity", "Unit Price", "Line Total", "Type"]];
+    items.forEach((item) => rows.push([
+      dateText,
+      item.name || "",
+      item.qty || 0,
+      item.sell || 0,
+      (item.qty || 0) * (item.sell || 0),
+      item.sellType === "npc" ? "npc" : "vend",
+    ]));
     return { name, rows };
   });
 
@@ -1511,13 +1495,13 @@ export default function ZenyFarmTracker({ initialBackup }) {
       durationMs: elapsedMs,
       items: items
         .filter((it) => (it.qty || 0) > 0)
-        .map((it) => ({ id: uid(), name: it.name, qty: it.qty || 0, sell: it.sell || 0, priceSource: it.priceSource, priceUpdatedAt: it.priceUpdatedAt })),
+        .map((it) => ({ id: uid(), name: it.name, qty: it.qty || 0, sell: it.sell || 0, sellType: it.sellType || "vend", priceSource: it.priceSource, priceUpdatedAt: it.priceUpdatedAt })),
       extraItems: extraItems
         .filter((it) => (it.qty || 0) > 0)
-        .map((it) => ({ id: uid(), name: it.name, qty: it.qty || 0, sell: it.sell || 0, priceSource: it.priceSource, priceUpdatedAt: it.priceUpdatedAt })),
+        .map((it) => ({ id: uid(), name: it.name, qty: it.qty || 0, sell: it.sell || 0, sellType: it.sellType || "vend", priceSource: it.priceSource, priceUpdatedAt: it.priceUpdatedAt })),
       costs: costItems
         .filter((it) => (it.qty || 0) > 0)
-        .map((it) => ({ id: uid(), name: it.name, qty: it.qty || 0, sell: it.sell || 0, priceSource: it.priceSource, priceUpdatedAt: it.priceUpdatedAt })),
+        .map((it) => ({ id: uid(), name: it.name, qty: it.qty || 0, sell: it.sell || 0, sellType: it.sellType || "vend", priceSource: it.priceSource, priceUpdatedAt: it.priceUpdatedAt })),
     };
     const updatedHistory = [entry, ...history];
     // Save before clearing the active session so an immediate close cannot
@@ -1622,38 +1606,18 @@ export default function ZenyFarmTracker({ initialBackup }) {
 
   const downloadSelectedSessionsCsv = () => {
     if (combineSelectedEntries.length === 0) return;
-    const headers = [
-      "Session Date", "Map", "Duration", "Main Zeny", "Extra Zeny", "Costs", "Net Zeny",
-      "Zeny per Hour", "Notes", "Section", "Item", "Quantity", "Unit Price", "Line Total", "Price Source",
-    ];
+    const headers = ["Date", "Item", "Quantity", "Unit Price", "Line Total", "Type"];
     const rows = [headers];
     combineSelectedEntries.forEach((session) => {
       const date = new Date(session.date);
-      const summary = [
-        Number.isNaN(date.getTime()) ? "" : date.toLocaleString(),
-        session.mapName || "",
-        fmtTime(session.durationMs || 0),
-        historyMainGross(session),
-        historyExtraGross(session),
-        historyCostsTotal(session),
-        historyTotal(session),
-        Math.round(historyZenyPerHour(session)),
-        session.notes || "",
-      ];
-      const details = [
-        ...(session.items || []).map((item) => ["Main", item]),
-        ...(session.extraItems || []).map((item) => ["Extras", item]),
-        ...(session.costs || []).map((item) => ["Costs", item]),
-      ];
-      if (details.length === 0) rows.push([...summary, "", "", "", "", "", ""]);
-      else details.forEach(([section, item]) => rows.push([
-        ...summary,
-        section,
+      const dateText = Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
+      [...(session.items || []), ...(session.extraItems || [])].forEach((item) => rows.push([
+        dateText,
         item.name || "",
         item.qty || 0,
         item.sell || 0,
         (item.qty || 0) * (item.sell || 0),
-        item.priceSource || "",
+        item.sellType === "npc" ? "npc" : "vend",
       ]));
     });
     const csvCell = (value) => {
@@ -1718,8 +1682,9 @@ export default function ZenyFarmTracker({ initialBackup }) {
             existing.qty += it.qty || 0;
             if (it.sell) existing.sell = it.sell;
             existing.count = existing.count || !!it.count;
+            existing.sellType = it.sellType || existing.sellType || "vend";
           } else {
-            map.set(key, { id: uid(), name: it.name.trim(), qty: it.qty || 0, sell: it.sell || 0, count: !!it.count });
+            map.set(key, { id: uid(), name: it.name.trim(), qty: it.qty || 0, sell: it.sell || 0, sellType: it.sellType || "vend", count: !!it.count });
           }
         });
       });
