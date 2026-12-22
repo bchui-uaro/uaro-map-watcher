@@ -285,6 +285,187 @@ function uid() {
   return `${Date.now()}-${uidCounter}`;
 }
 
+function xmlEscape(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;").replace(/'/g, "&apos;");
+}
+
+function xlsxColumnName(number) {
+  let name = "";
+  while (number > 0) {
+    const remainder = (number - 1) % 26;
+    name = String.fromCharCode(65 + remainder) + name;
+    number = Math.floor((number - 1) / 26);
+  }
+  return name;
+}
+
+function xlsxWorksheetXml(rows) {
+  const rowXml = rows.map((row, rowIndex) => {
+    const cells = row.map((value, columnIndex) => {
+      if (value === null || value === undefined || value === "") return "";
+      const ref = `${xlsxColumnName(columnIndex + 1)}${rowIndex + 1}`;
+      if (typeof value === "number" && Number.isFinite(value)) {
+        return `<c r="${ref}" t="n"><v>${value}</v></c>`;
+      }
+      return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(value)}</t></is></c>`;
+    }).join("");
+    return `<row r="${rowIndex + 1}">${cells}</row>`;
+  }).join("");
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowXml}</sheetData></worksheet>`;
+}
+
+function makeStoredZip(files) {
+  const encoder = new TextEncoder();
+  const crcTable = Array.from({ length: 256 }, (_, value) => {
+    let crc = value;
+    for (let bit = 0; bit < 8; bit++) crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+    return crc >>> 0;
+  });
+  const crc32 = (bytes) => {
+    let crc = 0xffffffff;
+    for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const localParts = [];
+  const centralParts = [];
+  let localOffset = 0;
+
+  files.forEach(({ name, content }) => {
+    const nameBytes = encoder.encode(name);
+    const dataBytes = encoder.encode(content);
+    const checksum = crc32(dataBytes);
+    const localHeader = new Uint8Array(30);
+    const localView = new DataView(localHeader.buffer);
+    localView.setUint32(0, 0x04034b50, true);
+    localView.setUint16(4, 20, true);
+    localView.setUint16(6, 0x0800, true);
+    localView.setUint16(8, 0, true);
+    localView.setUint16(10, 0, true);
+    localView.setUint16(12, 0x21, true);
+    localView.setUint32(14, checksum, true);
+    localView.setUint32(18, dataBytes.length, true);
+    localView.setUint32(22, dataBytes.length, true);
+    localView.setUint16(26, nameBytes.length, true);
+    localView.setUint16(28, 0, true);
+    localParts.push(localHeader, nameBytes, dataBytes);
+
+    const centralHeader = new Uint8Array(46);
+    const centralView = new DataView(centralHeader.buffer);
+    centralView.setUint32(0, 0x02014b50, true);
+    centralView.setUint16(4, 20, true);
+    centralView.setUint16(6, 20, true);
+    centralView.setUint16(8, 0x0800, true);
+    centralView.setUint16(10, 0, true);
+    centralView.setUint16(12, 0, true);
+    centralView.setUint16(14, 0x21, true);
+    centralView.setUint32(16, checksum, true);
+    centralView.setUint32(20, dataBytes.length, true);
+    centralView.setUint32(24, dataBytes.length, true);
+    centralView.setUint16(28, nameBytes.length, true);
+    centralView.setUint16(30, 0, true);
+    centralView.setUint16(32, 0, true);
+    centralView.setUint16(34, 0, true);
+    centralView.setUint16(36, 0, true);
+    centralView.setUint32(38, 0, true);
+    centralView.setUint32(42, localOffset, true);
+    centralParts.push(centralHeader, nameBytes);
+    localOffset += localHeader.length + nameBytes.length + dataBytes.length;
+  });
+
+  const centralSize = centralParts.reduce((size, part) => size + part.length, 0);
+  const endRecord = new Uint8Array(22);
+  const endView = new DataView(endRecord.buffer);
+  endView.setUint32(0, 0x06054b50, true);
+  endView.setUint16(4, 0, true);
+  endView.setUint16(6, 0, true);
+  endView.setUint16(8, files.length, true);
+  endView.setUint16(10, files.length, true);
+  endView.setUint32(12, centralSize, true);
+  endView.setUint32(16, localOffset, true);
+  endView.setUint16(20, 0, true);
+  return new Blob([...localParts, ...centralParts, endRecord], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+}
+
+function buildSessionWorkbook(sessions) {
+  const usedNames = new Set();
+  const sheets = sessions.map((session, index) => {
+    const date = new Date(session.date);
+    const dateLabel = Number.isNaN(date.getTime()) ? `Session ${index + 1}` : date.toLocaleDateString("en-US");
+    const rawName = `${session.mapName || "Session"} ${dateLabel}`.replace(/[\\/?*:[\]]/g, "-").trim();
+    let name = rawName.slice(0, 31) || `Session ${index + 1}`;
+    let suffix = 2;
+    while (usedNames.has(name.toLowerCase())) {
+      const tail = ` (${suffix++})`;
+      name = `${rawName.slice(0, 31 - tail.length)}${tail}`;
+    }
+    usedNames.add(name.toLowerCase());
+
+    const mainZeny = (session.items || []).reduce((sum, item) => sum + (item.qty || 0) * (item.sell || 0), 0);
+    const extraZeny = (session.extraItems || []).reduce((sum, item) => sum + (item.qty || 0) * (item.sell || 0), 0);
+    const costs = (session.costs || []).reduce((sum, item) => sum + (item.qty || 0) * (item.sell || 0), 0);
+    const rows = [
+      ["Ragnarok Online Zeny Session"],
+      ["Date", Number.isNaN(date.getTime()) ? "" : date.toLocaleString()],
+      ["Map", session.mapName || ""],
+      ["Duration", fmtTime(session.durationMs || 0)],
+      ["Main Zeny", mainZeny],
+      ["Extra Zeny", extraZeny],
+      ["Costs", costs],
+      ["Net Zeny", mainZeny - costs],
+      ["Zeny per Hour", historyZenyPerHour(session)],
+      ["Notes", session.notes || ""],
+      [],
+      ["Section", "Item", "Quantity", "Unit Price", "Line Total", "Price Source"],
+    ];
+    [["Main", session.items], ["Extras", session.extraItems], ["Costs", session.costs]].forEach(([section, items]) => {
+      (items || []).forEach((item) => rows.push([
+        section,
+        item.name || "",
+        item.qty || 0,
+        item.sell || 0,
+        (item.qty || 0) * (item.sell || 0),
+        item.priceSource || "",
+      ]));
+    });
+    return { name, rows };
+  });
+
+  const sheetOverrides = sheets.map((_, index) =>
+    `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+  ).join("");
+  const workbookSheets = sheets.map((sheet, index) =>
+    `<sheet name="${xmlEscape(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`
+  ).join("");
+  const relationships = sheets.map((_, index) =>
+    `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`
+  ).join("");
+  const files = [
+    {
+      name: "[Content_Types].xml",
+      content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${sheetOverrides}</Types>`,
+    },
+    {
+      name: "_rels/.rels",
+      content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    },
+    {
+      name: "xl/workbook.xml",
+      content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${workbookSheets}</sheets></workbook>`,
+    },
+    {
+      name: "xl/_rels/workbook.xml.rels",
+      content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relationships}</Relationships>`,
+    },
+    ...sheets.map((sheet, index) => ({
+      name: `xl/worksheets/sheet${index + 1}.xml`,
+      content: xlsxWorksheetXml(sheet.rows),
+    })),
+  ];
+  return makeStoredZip(files);
+}
+
 export default function ZenyFarmTracker({ initialBackup }) {
   const [items, setItems] = useState([]);
   const [extraItems, setExtraItems] = useState([]);
@@ -1438,6 +1619,69 @@ export default function ZenyFarmTracker({ initialBackup }) {
   };
 
   const combineSelectedEntries = history.filter((h) => combineSelectedIds.includes(h.id));
+
+  const downloadSelectedSessionsCsv = () => {
+    if (combineSelectedEntries.length === 0) return;
+    const headers = [
+      "Session Date", "Map", "Duration", "Main Zeny", "Extra Zeny", "Costs", "Net Zeny",
+      "Zeny per Hour", "Notes", "Section", "Item", "Quantity", "Unit Price", "Line Total", "Price Source",
+    ];
+    const rows = [headers];
+    combineSelectedEntries.forEach((session) => {
+      const date = new Date(session.date);
+      const summary = [
+        Number.isNaN(date.getTime()) ? "" : date.toLocaleString(),
+        session.mapName || "",
+        fmtTime(session.durationMs || 0),
+        historyMainGross(session),
+        historyExtraGross(session),
+        historyCostsTotal(session),
+        historyTotal(session),
+        Math.round(historyZenyPerHour(session)),
+        session.notes || "",
+      ];
+      const details = [
+        ...(session.items || []).map((item) => ["Main", item]),
+        ...(session.extraItems || []).map((item) => ["Extras", item]),
+        ...(session.costs || []).map((item) => ["Costs", item]),
+      ];
+      if (details.length === 0) rows.push([...summary, "", "", "", "", "", ""]);
+      else details.forEach(([section, item]) => rows.push([
+        ...summary,
+        section,
+        item.name || "",
+        item.qty || 0,
+        item.sell || 0,
+        (item.qty || 0) * (item.sell || 0),
+        item.priceSource || "",
+      ]));
+    });
+    const csvCell = (value) => {
+      const textValue = String(value ?? "");
+      return /[",\r\n]/.test(textValue) ? `"${textValue.replace(/"/g, '""')}"` : textValue;
+    };
+    const csv = `\ufeff${rows.map((row) => row.map(csvCell).join(",")).join("\r\n")}`;
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    link.href = url;
+    link.download = `ro-session-export-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const downloadSelectedSessionsWorkbook = () => {
+    if (combineSelectedEntries.length === 0) return;
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(buildSessionWorkbook(combineSelectedEntries));
+    link.href = url;
+    link.download = `ro-session-export-${new Date().toISOString().slice(0, 10)}.xlsx`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   // Sessions can only be combined if they're all from the same map, and no
   // gap between consecutive sessions (sorted by when they were saved)
@@ -3324,6 +3568,21 @@ export default function ZenyFarmTracker({ initialBackup }) {
               </span>
               <div className="flex items-center gap-2">
                 <button
+                  onClick={downloadSelectedSessionsCsv}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium"
+                  style={{ background: "#ffffff", color: "#374151", border: "1px solid #d1d5db" }}
+                >
+                  Export CSV
+                </button>
+                <button
+                  onClick={downloadSelectedSessionsWorkbook}
+                  title="Download one XLSX workbook with one tab per selected session. Open or import it in Google Sheets."
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium"
+                  style={{ background: "#ffffff", color: "#374151", border: "1px solid #d1d5db" }}
+                >
+                  Sheets Workbook
+                </button>
+                <button
                   onClick={combineSessions}
                   disabled={!combineValidation.valid}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium"
@@ -3375,7 +3634,7 @@ export default function ZenyFarmTracker({ initialBackup }) {
                           checked={isSelected}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleCombineSelect(h.id)}
-                          title="Select to combine with other sessions from the same map"
+                          title="Select for export or combining with other sessions"
                           style={{ width: "14px", height: "14px", accentColor: "#ff4b4b", cursor: "pointer", flexShrink: 0 }}
                         />
                         <div style={{ color: "#374151", minWidth: "150px", fontSize: "0.78rem", display: "flex", alignItems: "center", gap: "0.4rem" }}>
